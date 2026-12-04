@@ -1,0 +1,43 @@
+services:
+  pilearn:
+    build: .
+    container_name: pilearn-app
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      PI_LEARN_CLOUD_MODE: "1"
+      HOST: "0.0.0.0"
+      PORT: "3210"
+      TRUST_PROXY: "1"
+      PI_LEARN_STORAGE_ROOT: "/data"
+      PI_LEARN_PYTHON: "/opt/venv/bin/python"
+      TZ: "Asia/Ho_Chi_Minh"
+    volumes:
+      - pi_cloud_data:/data
+      - pi_agent_home:/home/node/.pi
+    expose:
+      - "3210"
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: pilearn-caddy
+    restart: unless-stopped
+    depends_on:
+      pilearn:
+        condition: service_healthy
+    environment:
+      APP_DOMAIN: ${APP_DOMAIN:-:80}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  pi_cloud_data:
+  pi_agent_home:
+  caddy_data:
+  caddy_config:

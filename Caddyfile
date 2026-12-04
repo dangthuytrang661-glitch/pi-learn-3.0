@@ -1,0 +1,19 @@
+# Khi chưa có tên miền: đặt APP_DOMAIN=:80 trong file .env (truy cập qua http://<IP-Azure>).
+# Khi đã gắn tên miền (vd: pilearn.me hoặc pilearn.duckdns.org): đặt APP_DOMAIN=pilearn.me
+# Caddy sẽ TỰ ĐỘNG xin và gia hạn chứng chỉ HTTPS (Let's Encrypt) miễn phí.
+{$APP_DOMAIN::80} {
+	encode zstd gzip
+
+	# Tăng giới hạn upload cho tài liệu (tối đa 10MB file gốc ~ 15MB JSON base64)
+	request_body {
+		max_size 16MB
+	}
+
+	reverse_proxy pilearn:3210 {
+		# Tắt buffering để SSE streaming (/events) hiện từng chữ AI mượt mà
+		flush_interval -1
+		header_up Host {host}
+		header_up X-Real-IP {remote_host}
+		header_up X-Forwarded-Proto {scheme}
+	}
+}
