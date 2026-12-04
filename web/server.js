@@ -186,6 +186,229 @@ function saveUsersSync(store) {
   fs.renameSync(tmp, USERS_FILE);
 }
 
+// ---------- Lightweight Analytics & Admin Helpers ----------
+const ANALYTICS_FILE = path.join(STORAGE_ROOT, 'analytics.json');
+let analyticsStore = null;
+let analyticsDirty = false;
+let analyticsFlushTimer = null;
+const dailyVisitorSets = new Map(); // day -> Set<visitorHash> (in-memory only, capped)
+
+function getVnDateKey(ts = Date.now()) {
+  return new Date(ts + 7 * 3600 * 1000).toISOString().slice(0, 10);
+}
+
+function getAnalyticsStore() {
+  if (analyticsStore) return analyticsStore;
+  const loaded = readJsonFileSync(ANALYTICS_FILE);
+  if (loaded && typeof loaded === 'object' && loaded.daily && typeof loaded.daily === 'object') {
+    analyticsStore = {
+      version: 1,
+      totalPageViews: Number(loaded.totalPageViews) || 0,
+      totalPrompts: Number(loaded.totalPrompts) || 0,
+      totalUploads: Number(loaded.totalUploads) || 0,
+      daily: loaded.daily
+    };
+  } else {
+    analyticsStore = { version: 1, totalPageViews: 0, totalPrompts: 0, totalUploads: 0, daily: {} };
+  }
+  return analyticsStore;
+}
+
+function flushAnalyticsSync() {
+  if (!analyticsDirty || !analyticsStore) return;
+  try {
+    // Giữ tối đa 30 ngày gần nhất để file gọn nhẹ
+    const keys = Object.keys(analyticsStore.daily).sort();
+    while (keys.length > 30) {
+      const oldest = keys.shift();
+      delete analyticsStore.daily[oldest];
+      dailyVisitorSets.delete(oldest);
+    }
+    writeJsonAtomicSync(ANALYTICS_FILE, analyticsStore);
+    analyticsDirty = false;
+  } catch {}
+}
+
+function scheduleAnalyticsFlush() {
+  analyticsDirty = true;
+  if (analyticsFlushTimer) return;
+  analyticsFlushTimer = setTimeout(() => {
+    analyticsFlushTimer = null;
+    flushAnalyticsSync();
+  }, 10000);
+  if (analyticsFlushTimer.unref) analyticsFlushTimer.unref();
+}
+
+function recordAnalyticsEvent(type, { ip = '', userId = '' } = {}) {
+  const store = getAnalyticsStore();
+  const day = getVnDateKey();
+  if (!store.daily[day]) {
+    store.daily[day] = { pageViews: 0, uniqueVisitors: 0, prompts: 0, uploads: 0, activeUsers: [] };
+  }
+  const d = store.daily[day];
+  if (!Array.isArray(d.activeUsers)) d.activeUsers = [];
+
+  if (type === 'pageview') {
+    store.totalPageViews++;
+    d.pageViews = (Number(d.pageViews) || 0) + 1;
+    if (ip) {
+      let set = dailyVisitorSets.get(day);
+      if (!set) { set = new Set(); dailyVisitorSets.set(day, set); }
+      if (set.size < 5000) {
+        const hash = crypto.createHash('sha256').update(`${day}:${ip}`).digest('hex').slice(0, 12);
+        if (!set.has(hash)) {
+          set.add(hash);
+          d.uniqueVisitors = Math.max(Number(d.uniqueVisitors) || 0, set.size);
+        }
+      }
+    }
+  } else if (type === 'prompt') {
+    store.totalPrompts++;
+    d.prompts = (Number(d.prompts) || 0) + 1;
+  } else if (type === 'upload') {
+    store.totalUploads++;
+    d.uploads = (Number(d.uploads) || 0) + 1;
+  }
+
+  if (userId && userId !== 'local' && !d.activeUsers.includes(userId) && d.activeUsers.length < 2000) {
+    d.activeUsers.push(userId);
+  }
+  scheduleAnalyticsFlush();
+}
+
+function isAdminRequest(u, user) {
+  const adminList = String(process.env.ADMIN_USERS || 'dangthuytrang661,htam41579').split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
+  const adminKey = String(process.env.ADMIN_KEY || '').trim();
+  const qKey = String(u.searchParams.get('key') || '').trim();
+  if (!AUTH_ENABLED) return true;
+  if (user && adminList.includes(String(user.username || '').toLowerCase())) return true;
+  if (adminKey && qKey && qKey === adminKey) return true;
+  return false;
+}
+
+function readFeedbackItems() {
+  const fbPath = path.join(STORAGE_ROOT, 'feedback.jsonl');
+  try {
+    if (!fs.existsSync(fbPath)) return [];
+    return fs.readFileSync(fbPath, 'utf8').split(/\r?\n/).filter(Boolean).map(line => {
+      try { return JSON.parse(line); } catch { return null; }
+    }).filter(Boolean).reverse();
+  } catch {
+    return [];
+  }
+}
+
+function scanDirStats(dirPath, filterFn = null) {
+  let count = 0;
+  let bytes = 0;
+  let latestMs = 0;
+  try {
+    if (!fs.existsSync(dirPath)) return { count, bytes, latestMs };
+    for (const name of fs.readdirSync(dirPath)) {
+      if (filterFn && !filterFn(name)) continue;
+      const st = fs.statSync(path.join(dirPath, name));
+      if (!st.isFile()) continue;
+      count++;
+      bytes += st.size;
+      if (st.mtimeMs > latestMs) latestMs = st.mtimeMs;
+    }
+  } catch {}
+  return { count, bytes, latestMs };
+}
+
+function collectAdminOverview() {
+  const analytics = getAnalyticsStore();
+  const today = getVnDateKey();
+  const todayStats = analytics.daily[today] || { pageViews: 0, uniqueVisitors: 0, prompts: 0, uploads: 0, activeUsers: [] };
+  const userStore = loadUsersSync();
+  const usersRaw = Object.values(userStore.users || {}).filter(Boolean);
+
+  let totalSessions = 0;
+  let totalUploadFiles = 0;
+  let totalUploadBytes = 0;
+  let totalTopics = 0;
+  let activePi = 0;
+  for (const rt of runtimes.values()) if (rt.pi) activePi++;
+
+  const users = usersRaw.map(u => {
+    const safeId = String(u.id || '').replace(/[^a-zA-Z0-9_-]/g, '');
+    const baseDir = safeId ? path.join(STORAGE_ROOT, 'users', safeId) : '';
+    const sess = baseDir ? scanDirStats(path.join(baseDir, 'sessions'), n => n.endsWith('.jsonl')) : { count: 0, bytes: 0, latestMs: 0 };
+    const upl = baseDir ? scanDirStats(path.join(baseDir, 'uploads')) : { count: 0, bytes: 0, latestMs: 0 };
+    const topics = baseDir ? scanDirStats(path.join(baseDir, 'state', 'Hồ sơ người học'), n => n.endsWith('.json')) : { count: 0, bytes: 0, latestMs: 0 };
+    totalSessions += sess.count;
+    totalUploadFiles += upl.count;
+    totalUploadBytes += upl.bytes;
+    totalTopics += topics.count;
+    const lastMs = Math.max(sess.latestMs, upl.latestMs, topics.latestMs, Date.parse(u.createdAt || '') || 0);
+    const rt = safeId ? runtimes.get(safeId) : null;
+    return {
+      id: safeId,
+      username: u.username || '',
+      displayName: u.displayName || u.username || '',
+      email: u.email || '',
+      createdAt: u.createdAt || '',
+      sessionCount: sess.count,
+      uploadCount: upl.count,
+      uploadBytes: upl.bytes,
+      topicCount: topics.count,
+      lastActiveAt: lastMs ? new Date(lastMs).toISOString() : '',
+      isOnline: Boolean(rt && rt.pi)
+    };
+  }).sort((a, b) => (b.lastActiveAt || '').localeCompare(a.lastActiveAt || ''));
+
+  const fbItems = readFeedbackItems();
+  const ratings = fbItems.filter(x => x.type === 'feedback' && typeof x.rating === 'number').map(x => x.rating);
+  const avgRating = ratings.length ? Number((ratings.reduce((a, b) => a + b, 0) / ratings.length).toFixed(2)) : null;
+
+  const dailyList = Object.entries(analytics.daily || {})
+    .sort((a, b) => b[0].localeCompare(a[0]))
+    .slice(0, 14)
+    .map(([date, v]) => ({
+      date,
+      pageViews: Number(v.pageViews) || 0,
+      uniqueVisitors: Number(v.uniqueVisitors) || 0,
+      activeUsers: Array.isArray(v.activeUsers) ? v.activeUsers.length : 0,
+      prompts: Number(v.prompts) || 0,
+      uploads: Number(v.uploads) || 0
+    }));
+
+  return {
+    generatedAt: new Date().toISOString(),
+    uptimeSec: Math.round(process.uptime()),
+    activePi,
+    maxConcurrentPi: MAX_CONCURRENT_PI,
+    traffic: {
+      totalPageViews: analytics.totalPageViews,
+      totalPrompts: analytics.totalPrompts,
+      totalUploads: analytics.totalUploads,
+      today: {
+        date: today,
+        pageViews: Number(todayStats.pageViews) || 0,
+        uniqueVisitors: Number(todayStats.uniqueVisitors) || 0,
+        activeUsers: Array.isArray(todayStats.activeUsers) ? todayStats.activeUsers.length : 0,
+        prompts: Number(todayStats.prompts) || 0,
+        uploads: Number(todayStats.uploads) || 0
+      },
+      daily: dailyList
+    },
+    content: {
+      totalUsers: users.length,
+      totalSessions,
+      totalUploadFiles,
+      totalUploadBytes,
+      totalTopics
+    },
+    feedback: {
+      total: fbItems.length,
+      avgRating,
+      ratingCount: ratings.length,
+      supportCount: fbItems.filter(x => x.type === 'support').length
+    },
+    users: users.slice(0, 100)
+  };
+}
+
 function hashPassword(password) {
   const salt = crypto.randomBytes(16).toString('hex');
   const hash = crypto.scryptSync(password, salt, 64).toString('hex');
@@ -1823,10 +2046,14 @@ const server = http.createServer(async (req, res) => {
     }
 
     // ---------- Static Frontend Files (Public) ----------
+    const isAdminPath =
+      u.pathname === '/admin' ||
+      u.pathname.startsWith('/admin/') ||
+      u.pathname.startsWith('/api/admin/');
     const isProtectedPath =
       u.pathname === '/events' ||
       u.pathname === '/dashboard' ||
-      u.pathname.startsWith('/admin/') ||
+      isAdminPath ||
       u.pathname.startsWith('/api/');
 
     if (!isProtectedPath) {
@@ -1836,6 +2063,10 @@ const server = http.createServer(async (req, res) => {
       if (!file.startsWith(PUB + path.sep) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) {
         res.writeHead(404, SEC_HEADERS);
         return res.end('Not found');
+      }
+      if (u.pathname === '/') {
+        const curUser = getAuthenticatedUser(req);
+        recordAnalyticsEvent('pageview', { ip: getClientIp(req), userId: curUser ? curUser.id : '' });
       }
       const isAsset = u.pathname.startsWith('/assets/');
       res.writeHead(200, {
@@ -1848,14 +2079,15 @@ const server = http.createServer(async (req, res) => {
 
     // ---------- Auth Gate cho toàn bộ API / SSE / Dashboard ----------
     const user = getAuthenticatedUser(req);
-    if (!user) {
-      if (u.pathname === '/dashboard') {
+    const hasAdminKeyAccess = isAdminPath && isAdminRequest(u, null);
+    if (!user && !hasAdminKeyAccess) {
+      if (u.pathname === '/dashboard' || u.pathname === '/admin' || u.pathname.startsWith('/admin/')) {
         res.writeHead(302, { ...SEC_HEADERS, Location: '/' });
         return res.end();
       }
       return json(res, 401, { ok: false, authRequired: true, error: 'Vui lòng đăng nhập để tiếp tục.' });
     }
-    const rt = getRuntime(user.id);
+    const rt = user ? getRuntime(user.id) : null;
 
     // ---------- SSE Events (cô lập hoàn toàn theo user) ----------
     if (u.pathname === '/events' && req.method === 'GET') {
@@ -2041,9 +2273,12 @@ const server = http.createServer(async (req, res) => {
     if (u.pathname === '/api/rpc' && req.method === 'POST') {
       const cmd = await readBody(req);
       if (!cmd || typeof cmd.type !== 'string') return json(res, 400, { error: 'Thiếu type' });
-      if (cmd.type === 'prompt' && CLOUD_MODE) {
-        const rl = checkRateLimit('prompt', user.id, RATE_LIMIT_PROMPTS_10M, 10 * 60 * 1000);
-        if (!rl.ok) return json(res, 429, { error: `Bạn gửi tin nhắn quá nhanh. Vui lòng thử lại sau ${rl.retryAfterSec} giây.` });
+      if (cmd.type === 'prompt') {
+        if (CLOUD_MODE) {
+          const rl = checkRateLimit('prompt', user.id, RATE_LIMIT_PROMPTS_10M, 10 * 60 * 1000);
+          if (!rl.ok) return json(res, 429, { error: `Bạn gửi tin nhắn quá nhanh. Vui lòng thử lại sau ${rl.retryAfterSec} giây.` });
+        }
+        recordAnalyticsEvent('prompt', { ip: getClientIp(req), userId: user.id });
       }
       if (cmd.type === 'abort' || cmd.type === 'new_session') cancelDialogs(rt);
       try { return json(res, 200, await requestPi(rt, cmd, cmd.type === 'abort' ? 90000 : 60000)); }
@@ -2180,6 +2415,7 @@ const server = http.createServer(async (req, res) => {
       if (req.method !== 'POST') return json(res, 405, { ok: false, error: 'Method not allowed' });
       const rl = checkRateLimit('upload', user.id, 20, 10 * 60 * 1000);
       if (!rl.ok) return json(res, 429, { ok: false, error: `Tải lên quá nhiều tệp liên tiếp. Thử lại sau ${rl.retryAfterSec} giây.` });
+      recordAnalyticsEvent('upload', { ip: getClientIp(req), userId: user.id });
       const rawOrigin = req.headers.origin;
       if (rawOrigin && !isAllowedOrigin(rawOrigin, req.headers.host)) {
         return json(res, 403, { ok: false, error: 'Forbidden origin' });
@@ -2516,30 +2752,128 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
-    if ((u.pathname === '/api/admin/feedback' || u.pathname === '/admin/feedback') && req.method === 'GET') {
-      const adminList = String(process.env.ADMIN_USERS || 'htam41579').split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
-      const adminKey = String(process.env.ADMIN_KEY || '').trim();
-      const qKey = String(u.searchParams.get('key') || '').trim();
-      const isAdmin = (!AUTH_ENABLED) ||
-        adminList.includes(String(user.username || '').toLowerCase()) ||
-        (adminKey && qKey && qKey === adminKey);
-      if (!isAdmin) {
+    if ((u.pathname === '/admin' || u.pathname === '/api/admin/overview') && req.method === 'GET') {
+      if (!isAdminRequest(u, user)) {
         return json(res, 403, { ok: false, error: 'Chỉ quản trị viên mới có quyền xem mục này.' });
       }
-      const fbPath = path.join(STORAGE_ROOT, 'feedback.jsonl');
-      let items = [];
-      try {
-        if (fs.existsSync(fbPath)) {
-          items = fs.readFileSync(fbPath, 'utf8').split(/\r?\n/).filter(Boolean).map(line => {
-            try { return JSON.parse(line); } catch { return null; }
-          }).filter(Boolean).reverse();
-        }
-      } catch {}
+      const data = collectAdminOverview();
+      if (u.pathname === '/api/admin/overview') {
+        return json(res, 200, { ok: true, ...data });
+      }
+      const qKey = String(u.searchParams.get('key') || '').trim();
+      const keyQs = qKey ? `?key=${encodeURIComponent(qKey)}` : '';
+      const escH = s => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+      const fmtBytes = b => b >= 1048576 ? (b / 1048576).toFixed(1) + ' MB' : b >= 1024 ? Math.round(b / 1024) + ' KB' : b + ' B';
+      const fmtUp = sec => {
+        const d = Math.floor(sec / 86400);
+        const h = Math.floor((sec % 86400) / 3600);
+        const m = Math.floor((sec % 3600) / 60);
+        return (d ? d + 'd ' : '') + (h ? h + 'h ' : '') + m + 'm';
+      };
+      const maxViews = Math.max(1, ...data.traffic.daily.map(d => d.pageViews));
+      const dailyRows = data.traffic.daily.map(d => {
+        const pct = Math.round((d.pageViews / maxViews) * 100);
+        return `<tr>
+          <td><b>${escH(d.date)}</b></td>
+          <td><div class="bar-wrap"><div class="bar" style="width:${pct}%"></div><span>${d.pageViews}</span></div></td>
+          <td>${d.uniqueVisitors}</td>
+          <td>${d.activeUsers}</td>
+          <td>${d.prompts}</td>
+          <td>${d.uploads}</td>
+        </tr>`;
+      }).join('') || '<tr><td colspan="6" style="color:#5d7068;text-align:center">Chưa có dữ liệu truy cập.</td></tr>';
+
+      const userRows = data.users.map(usr => {
+        const badge = usr.isOnline
+          ? '<span class="pill on">Đang học</span>'
+          : '<span class="pill off">Nghỉ</span>';
+        const last = usr.lastActiveAt ? usr.lastActiveAt.slice(0, 16).replace('T', ' ') + ' UTC' : '—';
+        const created = usr.createdAt ? usr.createdAt.slice(0, 10) : '—';
+        return `<tr>
+          <td><b>${escH(usr.displayName)}</b><div class="sub">@${escH(usr.username)}${usr.email ? ' · ' + escH(usr.email) : ''}</div></td>
+          <td>${badge}</td>
+          <td>${usr.sessionCount}</td>
+          <td>${usr.topicCount}</td>
+          <td>${usr.uploadCount} <span class="sub">(${fmtBytes(usr.uploadBytes)})</span></td>
+          <td>${escH(created)}</td>
+          <td>${escH(last)}</td>
+        </tr>`;
+      }).join('') || '<tr><td colspan="7" style="color:#5d7068;text-align:center">Chưa có người dùng đăng ký.</td></tr>';
+
+      const htmlPage = `<!doctype html><html lang="vi"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PI Learn · Quản trị hệ thống</title><link rel="icon" type="image/png" href="/assets/pipi/favicon.png"><style>
+body{margin:0 auto;max-width:1080px;padding:24px 18px 56px;font:14.5px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:#fafbf8;color:#1d3832}
+.top{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:18px}
+.nav{display:flex;gap:8px;flex-wrap:wrap}
+a.btn{display:inline-flex;align-items:center;gap:6px;padding:8px 14px;border-radius:999px;border:1.5px solid #e8ede8;background:#fff;color:#1d3832;text-decoration:none;font-weight:600;font-size:13.5px}
+a.btn:hover{border-color:#1b8670;color:#1b8670}
+.kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:20px}
+.kpi{background:#fff;border:1.5px solid #e8ede8;border-radius:16px;padding:14px 16px}
+.kpi b{display:block;font-size:24px;line-height:1.2;margin-bottom:4px}
+.kpi span{font-size:12.5px;color:#5d7068;display:block}
+.kpi small{font-size:12px;color:#1b8670;font-weight:600}
+.section{background:#fff;border:1.5px solid #e8ede8;border-radius:16px;padding:16px 18px;margin-bottom:18px;overflow-x:auto}
+.section h2{margin:0 0 12px;font-size:16.5px;display:flex;align-items:center;justify-content:space-between;gap:8px}
+table{width:100%;border-collapse:collapse;font-size:13.5px}
+th,td{text-align:left;padding:9px 10px;border-bottom:1px solid #eef2ee;vertical-align:middle}
+th{color:#5d7068;font-weight:600;font-size:12.5px;white-space:nowrap}
+tr:last-child td{border-bottom:none}
+.sub{font-size:12px;color:#5d7068}
+.bar-wrap{display:flex;align-items:center;gap:8px;min-width:120px}
+.bar{height:8px;border-radius:999px;background:#35b99a;min-width:2px}
+.pill{display:inline-block;padding:2px 9px;border-radius:999px;font-size:12px;font-weight:700}
+.pill.on{background:#e3f6f0;color:#1b8670}
+.pill.off{background:#f1f4f1;color:#5d7068}
+@media(max-width:840px){.kpis{grid-template-columns:repeat(2,1fr)}}
+@media(max-width:500px){.kpis{grid-template-columns:1fr}}
+</style>
+<div class="top">
+  <div>
+    <h1 style="margin:0;font-size:24px">Bảng theo dõi PI Learn</h1>
+    <div class="sub">Uptime: ${escH(fmtUp(data.uptimeSec))} · AI đang chạy: ${data.activePi}/${data.maxConcurrentPi} · Cập nhật: ${escH(data.generatedAt.slice(0, 19).replace('T', ' '))} UTC</div>
+  </div>
+  <div class="nav">
+    <a class="btn" href="/admin/feedback${keyQs}">Phản hồi (${data.feedback.total})</a>
+    <a class="btn" href="/api/admin/overview${keyQs}" target="_blank">JSON</a>
+    <a class="btn" href="/">← Về PI Learn</a>
+  </div>
+</div>
+<div class="kpis">
+  <div class="kpi"><b>${data.traffic.today.pageViews}</b><span>Lượt truy cập hôm nay</span><small>Khách duy nhất: ${data.traffic.today.uniqueVisitors} · Tổng: ${data.traffic.totalPageViews}</small></div>
+  <div class="kpi"><b>${data.traffic.today.activeUsers} / ${data.content.totalUsers}</b><span>User hoạt động hôm nay / Tổng</span><small>Hỏi AI hôm nay: ${data.traffic.today.prompts} (Tổng: ${data.traffic.totalPrompts})</small></div>
+  <div class="kpi"><b>${data.content.totalSessions}</b><span>Tổng phiên học (sessions)</span><small>${data.content.totalTopics} chủ đề · ${data.content.totalUploadFiles} tệp (${fmtBytes(data.content.totalUploadBytes)})</small></div>
+  <div class="kpi"><b>${data.feedback.avgRating !== null ? data.feedback.avgRating + ' / 5 ⭐' : '—'}</b><span>Đánh giá trung bình (${data.feedback.ratingCount})</span><small>${data.feedback.supportCount} yêu cầu hỗ trợ</small></div>
+</div>
+<section class="section">
+  <h2>Lưu lượng 14 ngày gần nhất <span class="sub">Múi giờ UTC+7</span></h2>
+  <table>
+    <thead><tr><th>Ngày</th><th>Lượt truy cập</th><th>Khách duy nhất</th><th>User hoạt động</th><th>Lượt hỏi AI</th><th>Tải tài liệu</th></tr></thead>
+    <tbody>${dailyRows}</tbody>
+  </table>
+</section>
+<section class="section">
+  <h2>Người dùng &amp; Nội dung học tập <span class="sub">Hiển thị tối đa 100 tài khoản gần nhất</span></h2>
+  <table>
+    <thead><tr><th>Người dùng</th><th>Trạng thái</th><th>Phiên học</th><th>Chủ đề</th><th>Tài liệu</th><th>Ngày tạo</th><th>Hoạt động cuối</th></tr></thead>
+    <tbody>${userRows}</tbody>
+  </table>
+</section>
+</html>`;
+      res.writeHead(200, { ...SEC_HEADERS, 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+      return res.end(htmlPage);
+    }
+
+    if ((u.pathname === '/api/admin/feedback' || u.pathname === '/admin/feedback') && req.method === 'GET') {
+      if (!isAdminRequest(u, user)) {
+        return json(res, 403, { ok: false, error: 'Chỉ quản trị viên mới có quyền xem mục này.' });
+      }
+      const items = readFeedbackItems();
       const ratings = items.filter(x => x.type === 'feedback' && typeof x.rating === 'number').map(x => x.rating);
       const avgRating = ratings.length ? Number((ratings.reduce((a, b) => a + b, 0) / ratings.length).toFixed(2)) : null;
       if (u.pathname === '/api/admin/feedback') {
         return json(res, 200, { ok: true, total: items.length, avgRating, items });
       }
+      const qKey = String(u.searchParams.get('key') || '').trim();
+      const keyQs = qKey ? `?key=${encodeURIComponent(qKey)}` : '';
       const escH = s => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
       const rows = items.map(it => {
         const badge = it.type === 'support'
@@ -2551,7 +2885,7 @@ const server = http.createServer(async (req, res) => {
           + `<p>${escH(it.message || '(Không có ghi chú thêm)')}</p>`
           + `<div class="meta">${it.contact ? `Liên hệ: <b>${escH(it.contact)}</b> · ` : ''}View: ${escH(it.meta && it.meta.view)} · Lang: ${escH(it.meta && it.meta.lang)} · Screen: ${escH(it.meta && it.meta.viewport)}</div></article>`;
       }).join('') || '<p style="color:#5d7068">Chưa có phản hồi hoặc yêu cầu hỗ trợ nào.</p>';
-      const htmlPage = `<!doctype html><html lang="vi"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PI Learn · Phản hồi &amp; Hỗ trợ</title><link rel="icon" type="image/png" href="/assets/pipi/favicon.png"><style>body{margin:0 auto;max-width:920px;padding:24px 18px 48px;font:14.5px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:#fafbf8;color:#1d3832}.top{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:18px}a.btn{display:inline-flex;align-items:center;gap:6px;padding:8px 14px;border-radius:999px;border:1.5px solid #e8ede8;background:#fff;color:#1d3832;text-decoration:none;font-weight:600}.kpis{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-bottom:18px}.kpi{background:#fff;border:1.5px solid #e8ede8;border-radius:16px;padding:14px 16px}.kpi b{display:block;font-size:26px}.kpi span{font-size:12.5px;color:#5d7068}.card{background:#fff;border:1.5px solid #e8ede8;border-radius:16px;padding:14px 16px;margin-bottom:12px}.hd{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px}.hd small{color:#5d7068}.tag{padding:2px 9px;border-radius:999px;font-size:12px;font-weight:700}.tag.rate{background:#fff4d6;color:#9a6700}.tag.sup{background:#fdeceb;color:#c2412f}.tags{display:flex;gap:6px;flex-wrap:wrap;margin:6px 0}.chip{font-size:12px;padding:2px 8px;border-radius:999px;background:#e3f6f0;color:#1b8670;font-weight:600}.card p{margin:8px 0;white-space:pre-wrap}.meta{font-size:12px;color:#5d7068}@media(max-width:600px){.kpis{grid-template-columns:1fr}}</style><div class="top"><div><h1 style="margin:0;font-size:24px">Phản hồi &amp; Yêu cầu hỗ trợ</h1><div style="color:#5d7068;font-size:13px">Quản trị PI Learn 3.0</div></div><div style="display:flex;gap:8px"><a class="btn" href="/api/admin/feedback" target="_blank">JSON</a><a class="btn" href="/">← Về PI Learn</a></div></div><div class="kpis"><div class="kpi"><b>${items.length}</b><span>Tổng phản hồi</span></div><div class="kpi"><b>${avgRating !== null ? avgRating + ' / 5 ⭐' : '—'}</b><span>Điểm đánh giá trung bình (${ratings.length})</span></div><div class="kpi"><b>${items.filter(x => x.type === 'support').length}</b><span>Yêu cầu hỗ trợ / báo lỗi</span></div></div>${rows}</html>`;
+      const htmlPage = `<!doctype html><html lang="vi"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PI Learn · Phản hồi &amp; Hỗ trợ</title><link rel="icon" type="image/png" href="/assets/pipi/favicon.png"><style>body{margin:0 auto;max-width:920px;padding:24px 18px 48px;font:14.5px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:#fafbf8;color:#1d3832}.top{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:18px}a.btn{display:inline-flex;align-items:center;gap:6px;padding:8px 14px;border-radius:999px;border:1.5px solid #e8ede8;background:#fff;color:#1d3832;text-decoration:none;font-weight:600}.kpis{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-bottom:18px}.kpi{background:#fff;border:1.5px solid #e8ede8;border-radius:16px;padding:14px 16px}.kpi b{display:block;font-size:26px}.kpi span{font-size:12.5px;color:#5d7068}.card{background:#fff;border:1.5px solid #e8ede8;border-radius:16px;padding:14px 16px;margin-bottom:12px}.hd{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px}.hd small{color:#5d7068}.tag{padding:2px 9px;border-radius:999px;font-size:12px;font-weight:700}.tag.rate{background:#fff4d6;color:#9a6700}.tag.sup{background:#fdeceb;color:#c2412f}.tags{display:flex;gap:6px;flex-wrap:wrap;margin:6px 0}.chip{font-size:12px;padding:2px 8px;border-radius:999px;background:#e3f6f0;color:#1b8670;font-weight:600}.card p{margin:8px 0;white-space:pre-wrap}.meta{font-size:12px;color:#5d7068}@media(max-width:600px){.kpis{grid-template-columns:1fr}}</style><div class="top"><div><h1 style="margin:0;font-size:24px">Phản hồi &amp; Yêu cầu hỗ trợ</h1><div style="color:#5d7068;font-size:13px">Quản trị PI Learn 3.0</div></div><div style="display:flex;gap:8px"><a class="btn" href="/admin${keyQs}">← Tổng quan</a><a class="btn" href="/api/admin/feedback${keyQs}" target="_blank">JSON</a><a class="btn" href="/">← Về PI Learn</a></div></div><div class="kpis"><div class="kpi"><b>${items.length}</b><span>Tổng phản hồi</span></div><div class="kpi"><b>${avgRating !== null ? avgRating + ' / 5 ⭐' : '—'}</b><span>Điểm đánh giá trung bình (${ratings.length})</span></div><div class="kpi"><b>${items.filter(x => x.type === 'support').length}</b><span>Yêu cầu hỗ trợ / báo lỗi</span></div></div>${rows}</html>`;
       res.writeHead(200, { ...SEC_HEADERS, 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
       return res.end(htmlPage);
     }
@@ -2612,6 +2946,7 @@ const server = http.createServer(async (req, res) => {
 });
 
 function shutdown() {
+  flushAnalyticsSync();
   for (const rt of runtimes.values()) {
     if (rt.pi) killTree(rt.pi.proc);
   }
@@ -2637,7 +2972,7 @@ function findUserRecordById(uid) {
 function resolveAdminEmail() {
   const envEmail = String(process.env.ADMIN_EMAIL || '').trim();
   if (EMAIL_RE.test(envEmail)) return envEmail;
-  const adminList = String(process.env.ADMIN_USERS || 'htam41579').split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
+  const adminList = String(process.env.ADMIN_USERS || 'dangthuytrang661,htam41579').split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
   try {
     const store = loadUsersSync();
     for (const u of Object.values(store.users || {})) {
