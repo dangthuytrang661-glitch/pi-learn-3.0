@@ -7456,8 +7456,9 @@ function toggleArrItem(arr,val){
   if(idx>=0)arr.splice(idx,1);else arr.push(val);
 }
 
-function renderObStep(){
+function renderObStep(resetScroll){
   const body=$p('#ob-body');if(!body||!obDraft)return;
+  const prevScroll=body.scrollTop;
   const st=OB_STEPS[obStep]||OB_STEPS[0];
   $p('#ob-step-lbl').textContent=st.title;
   $p('#ob-q-lbl').textContent=st.qLabel;
@@ -7562,7 +7563,7 @@ function renderObStep(){
     ta.oninput=()=>{obDraft.personalNotes=ta.value};
     q11.append(ta);
   }
-  body.scrollTop=0;
+  body.scrollTop=resetScroll?0:prevScroll;
 }
 
 function openOnboardingModal(autoTrigger){
@@ -7572,7 +7573,7 @@ function openOnboardingModal(autoTrigger){
   }
   obStep=0;
   obDraft=Object.assign(emptyObDraft(),learnerPersona&&typeof learnerPersona==='object'?JSON.parse(JSON.stringify(learnerPersona)):{});
-  renderObStep();
+  renderObStep(true);
   ov.classList.add('on');
   setTimeout(()=>{try{$p('#ob-pn').focus()}catch(_){}},30);
 }
@@ -7609,8 +7610,8 @@ async function saveOnboarding(completed){
 if($p('#bob'))$p('#bob').onclick=()=>openOnboardingModal(false);
 if($p('#ob-close'))$p('#ob-close').onclick=()=>closeOnboardingModal();
 if($p('#ob-skip'))$p('#ob-skip').onclick=()=>saveOnboarding(false);
-if($p('#ob-prev'))$p('#ob-prev').onclick=()=>{if(obStep>0){obStep--;renderObStep()}};
-if($p('#ob-next'))$p('#ob-next').onclick=()=>{if(obStep<OB_STEPS.length-1){obStep++;renderObStep()}else{saveOnboarding(true)}};
+if($p('#ob-prev'))$p('#ob-prev').onclick=()=>{if(obStep>0){obStep--;renderObStep(true)}};
+if($p('#ob-next'))$p('#ob-next').onclick=()=>{if(obStep<OB_STEPS.length-1){obStep++;renderObStep(true)}else{saveOnboarding(true)}};
 if($p('#ob-ov'))$p('#ob-ov').addEventListener('click',e=>{if(e.target===$p('#ob-ov'))closeOnboardingModal()});
 
 /* ---------- Tutor Personality Modal (5 Preset + 5 Sliders + Custom Rules) ---------- */
@@ -8678,9 +8679,10 @@ const FB_SUP_CATS=[
   ['question','Hỏi cách sử dụng']
 ];
 
-function renderFeedbackModal(){
+function renderFeedbackModal(resetScroll){
   const body=$p('#fb-body'), ft=$p('#fb-ft');
   if(!body)return;
+  const prevScroll=body.scrollTop;
   ['feedback','support'].forEach(t=>{
     const b=$p('[data-fb-tab="'+t+'"]');
     if(b){b.classList.toggle('on',fbTab===t);b.setAttribute('aria-selected',fbTab===t?'true':'false')}
@@ -8747,12 +8749,13 @@ function renderFeedbackModal(){
   const ta=$p('#fb-msg'), ct=$p('#fb-contact');
   if(ta)ta.oninput=()=>{fbMsg=ta.value};
   if(ct)ct.oninput=()=>{fbContact=ct.value};
+  body.scrollTop=resetScroll?0:prevScroll;
 }
 
 function openFeedbackModal(tab){
   const ov=$p('#fb-ov');if(!ov)return;
   fbTab=tab||'feedback';fbSent=false;fbBusy=false;
-  renderFeedbackModal();
+  renderFeedbackModal(true);
   ov.classList.add('on');
   setTimeout(()=>{try{$p('#fb-pn').focus()}catch(_){}},30);
 }
@@ -8801,7 +8804,7 @@ if($p('#fb-cancel'))$p('#fb-cancel').onclick=()=>closeFeedbackModal();
 if($p('#fb-submit'))$p('#fb-submit').onclick=()=>submitFeedback();
 if($p('#fb-ov'))$p('#fb-ov').addEventListener('click',e=>{if(e.target===$p('#fb-ov'))closeFeedbackModal()});
 document.querySelectorAll('[data-fb-tab]').forEach(b=>{
-  b.onclick=()=>{fbTab=b.getAttribute('data-fb-tab')||'feedback';fbSent=false;renderFeedbackModal()};
+  b.onclick=()=>{fbTab=b.getAttribute('data-fb-tab')||'feedback';fbSent=false;renderFeedbackModal(true)};
 });
 
 /* ---------- Email Study Reminders Settings (#em-sec) ---------- */
