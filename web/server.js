@@ -2768,13 +2768,32 @@ const server = http.createServer(async (req, res) => {
         const d = Math.floor(sec / 86400);
         const h = Math.floor((sec % 86400) / 3600);
         const m = Math.floor((sec % 3600) / 60);
-        return (d ? d + 'd ' : '') + (h ? h + 'h ' : '') + m + 'm';
+        return (d ? d + ' ngày ' : '') + (h ? h + ' giờ ' : '') + m + ' phút';
+      };
+      const fmtVnDT = (iso, withSec) => {
+        if (!iso) return '—';
+        const ms = Date.parse(iso);
+        if (!Number.isFinite(ms)) return String(iso);
+        const vn = new Date(ms + 7 * 3600 * 1000);
+        const p2 = n => String(n).padStart(2, '0');
+        const t = p2(vn.getUTCHours()) + ':' + p2(vn.getUTCMinutes()) + (withSec ? ':' + p2(vn.getUTCSeconds()) : '');
+        return `${t} · ${p2(vn.getUTCDate())}/${p2(vn.getUTCMonth() + 1)}/${vn.getUTCFullYear()}`;
+      };
+      const fmtVnDay = raw => {
+        if (!raw) return '—';
+        const m = String(raw).match(/^(\d{4})-(\d{2})-(\d{2})$/);
+        if (m) return `${m[3]}/${m[2]}/${m[1]}`;
+        const ms = Date.parse(raw);
+        if (!Number.isFinite(ms)) return String(raw);
+        const vn = new Date(ms + 7 * 3600 * 1000);
+        const p2 = n => String(n).padStart(2, '0');
+        return `${p2(vn.getUTCDate())}/${p2(vn.getUTCMonth() + 1)}/${vn.getUTCFullYear()}`;
       };
       const maxViews = Math.max(1, ...data.traffic.daily.map(d => d.pageViews));
       const dailyRows = data.traffic.daily.map(d => {
         const pct = Math.round((d.pageViews / maxViews) * 100);
         return `<tr>
-          <td><b>${escH(d.date)}</b></td>
+          <td><b>${escH(fmtVnDay(d.date))}</b></td>
           <td><div class="bar-wrap"><div class="bar" style="width:${pct}%"></div><span>${d.pageViews}</span></div></td>
           <td>${d.uniqueVisitors}</td>
           <td>${d.activeUsers}</td>
@@ -2787,8 +2806,8 @@ const server = http.createServer(async (req, res) => {
         const badge = usr.isOnline
           ? '<span class="pill on">Đang học</span>'
           : '<span class="pill off">Nghỉ</span>';
-        const last = usr.lastActiveAt ? usr.lastActiveAt.slice(0, 16).replace('T', ' ') + ' UTC' : '—';
-        const created = usr.createdAt ? usr.createdAt.slice(0, 10) : '—';
+        const last = fmtVnDT(usr.lastActiveAt, false);
+        const created = fmtVnDay(usr.createdAt);
         return `<tr>
           <td><b>${escH(usr.displayName)}</b><div class="sub">@${escH(usr.username)}${usr.email ? ' · ' + escH(usr.email) : ''}</div></td>
           <td>${badge}</td>
@@ -2829,7 +2848,7 @@ tr:last-child td{border-bottom:none}
 <div class="top">
   <div>
     <h1 style="margin:0;font-size:24px">Bảng theo dõi PI Learn</h1>
-    <div class="sub">Uptime: ${escH(fmtUp(data.uptimeSec))} · AI đang chạy: ${data.activePi}/${data.maxConcurrentPi} · Cập nhật: ${escH(data.generatedAt.slice(0, 19).replace('T', ' '))} UTC</div>
+    <div class="sub">Thời gian chạy: ${escH(fmtUp(data.uptimeSec))} · AI đang chạy: ${data.activePi}/${data.maxConcurrentPi} · Cập nhật: ${escH(fmtVnDT(data.generatedAt, true))} (Giờ VN)</div>
   </div>
   <div class="nav">
     <a class="btn" href="/admin/feedback${keyQs}">Phản hồi (${data.feedback.total})</a>
@@ -2875,12 +2894,20 @@ tr:last-child td{border-bottom:none}
       const qKey = String(u.searchParams.get('key') || '').trim();
       const keyQs = qKey ? `?key=${encodeURIComponent(qKey)}` : '';
       const escH = s => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+      const fmtVnDT = iso => {
+        if (!iso) return '—';
+        const ms = Date.parse(iso);
+        if (!Number.isFinite(ms)) return String(iso);
+        const vn = new Date(ms + 7 * 3600 * 1000);
+        const p2 = n => String(n).padStart(2, '0');
+        return `${p2(vn.getUTCHours())}:${p2(vn.getUTCMinutes())} · ${p2(vn.getUTCDate())}/${p2(vn.getUTCMonth() + 1)}/${vn.getUTCFullYear()} (Giờ VN)`;
+      };
       const rows = items.map(it => {
         const badge = it.type === 'support'
           ? `<span class="tag sup">Hỗ trợ · ${escH(it.category)}</span>`
           : `<span class="tag rate">⭐ ${it.rating || '—'}/5</span>`;
         const tags = (it.tags || []).map(t => `<span class="chip">${escH(t)}</span>`).join(' ');
-        return `<article class="card"><div class="hd">${badge} <b>${escH(it.displayName || it.username)}</b> <small>@${escH(it.username)} · ${escH((it.createdAt || '').slice(0, 19).replace('T', ' '))} UTC</small></div>`
+        return `<article class="card"><div class="hd">${badge} <b>${escH(it.displayName || it.username)}</b> <small>@${escH(it.username)} · ${escH(fmtVnDT(it.createdAt))}</small></div>`
           + (tags ? `<div class="tags">${tags}</div>` : '')
           + `<p>${escH(it.message || '(Không có ghi chú thêm)')}</p>`
           + `<div class="meta">${it.contact ? `Liên hệ: <b>${escH(it.contact)}</b> · ` : ''}View: ${escH(it.meta && it.meta.view)} · Lang: ${escH(it.meta && it.meta.lang)} · Screen: ${escH(it.meta && it.meta.viewport)}</div></article>`;
